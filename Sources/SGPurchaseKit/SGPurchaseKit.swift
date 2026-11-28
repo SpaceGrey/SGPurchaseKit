@@ -44,6 +44,19 @@ public class SGPurchases{
             await Self.shared.refreshPurchaseStatusAfterItemConfiguration()
         }
     }
+
+    /// Returns the date the customer first acquired the app from the App Store.
+    /// Throws if the app transaction is unavailable or fails verification.
+    @available(iOS 16.0, macOS 13.0, tvOS 16.0, watchOS 9.0, *)
+    public func originalAppPurchaseDate() async throws -> Date {
+        do {
+            let result = try await AppTransaction.shared
+            return try checkVerified(result).originalPurchaseDate
+        } catch {
+            Logger.log("Could not read the verified app purchase date: \(Logger.storeKitErrorDescription(error))")
+            throw error
+        }
+    }
     
     //Generics - check the verificationResults
     func checkVerified<T>(_ result: VerificationResult<T>) throws -> T {
