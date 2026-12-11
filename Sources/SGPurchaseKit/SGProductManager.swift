@@ -13,6 +13,8 @@ class SGProductManager {
     private var items: Set<SGProduct> = []
     @MainActor
     private var plistModels: [PlistModel] = []
+    @MainActor
+    private var loadTask: Task<Void, Never>? = nil
     private var initTask: Task<Void, Never>? = nil
     @MainActor
     var needReload:Bool{
@@ -43,13 +45,31 @@ class SGProductManager {
             Logger.log("Initialized purchase groups: \(model.map(\.groupName).sorted().joined(separator: ", "))")
         }
     }
+    @MainActor
     func loadItems() async {
         await initTask?.value
-        guard await needReload else {
+        // Deduplicate concurrent metadata loads so overlapping startup or restore
+        // checks cannot race on `Product.products(for:)` or overwrite live state.
+        if let loadTask {
+            await loadTask.value
             return
         }
+        guard needReload else {
+            return
+        }
+        let models = plistModels
+        let task = Task { @MainActor [weak self] in
+            defer { self?.loadTask = nil }
+            await self?.performLoadItems(models: models)
+        }
+        loadTask = task
+        await task.value
+    }
+
+    @MainActor
+    private func performLoadItems(models: [PlistModel]) async {
         // Load products from purchase id
-        for model in await plistModels {
+        for model in models {
             let key = model.groupName
             let value = model.stringItems
             let products: [Product]
@@ -75,16 +95,25 @@ class SGProductManager {
                 Logger.log("StoreKit product metadata missing for group \(key): \(missingProductIDs.joined(separator: ", "))")
             }
             for productID in value {
-                let p = SGProduct(productId: productID, group: key)
-                p.product = products.first{$0.id == productID}
-                let _ = await MainActor.run{
-                    items.remove(p)
-                    items.insert(p)
+                let fetchedProduct = products.first { $0.id == productID }
+                // Mutate existing items in place instead of removing and reinserting so
+                // live `purchaseInfo` written by a transaction update is never wiped out.
+                let product: SGProduct
+                if let existing = items.first(where: { $0.productId == productID }) {
+                    if let fetchedProduct {
+                        existing.product = fetchedProduct
+                    }
+                    product = existing
+                } else {
+                    let created = SGProduct(productId: productID, group: key)
+                    created.product = fetchedProduct
+                    items.insert(created)
+                    product = created
                 }
-                if let product = p.product {
+                if let storeProduct = product.product {
                     Logger.log(
                         "Group \(key) product metadata loaded for \(productID), " +
-                        "isFamilyShareable=\(product.familySharingLogDescription)"
+                        "isFamilyShareable=\(storeProduct.familySharingLogDescription)"
                     )
                 } else {
                     Logger.log("Group \(key) product metadata unavailable for \(productID)")
